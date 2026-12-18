@@ -1,0 +1,4 @@
+fields @timestamp, name, traceId
+| filter @message like "budi@example.com"
+| sort @timestamp desc
+| limit 20

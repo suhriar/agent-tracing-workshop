@@ -1,0 +1,128 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Agent tool-call tracing workshop: SNS topic, alarm on the detector's metric,
+  saved Logs Insights queries for aws/spans, and (second deploy) a metric filter on aws/spans.
+  Transaction Search itself is turned on with scripts/enable-transaction-search.sh, not here.
+
+Parameters:
+  NotificationEmail:
+    Type: String
+    Default: ""
+    Description: Optional. You get a confirmation email from SNS and must click the link.
+  MetricNamespace:
+    Type: String
+    Default: AgentWorkshop
+  SpansLogGroupExists:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Set to true once aws/spans has spans in it (Lab 4) to add the metric filter.
+  MaxToolCalls:
+    Type: Number
+    Default: 5
+
+Conditions:
+  HasEmail: !Not [!Equals [!Ref NotificationEmail, ""]]
+  WithSpanMetricFilter: !Equals [!Ref SpansLogGroupExists, "true"]
+
+Resources:
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: agent-workshop-alerts
+
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # detect.py --publish puts FlaggedRequests. Missing data counts as OK,
+  # so the alarm stays quiet when nobody runs the detector.
+  FlaggedRequestsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: agent-workshop-flagged-requests
+      AlarmDescription: detect.py found an agent request with too many or repeated tool calls
+      Namespace: !Ref MetricNamespace
+      MetricName: FlaggedRequests
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  # Reads agent_tool_calls straight from the handle_request span, no detector needed.
+  # Only works if aws/spans keeps span attributes under "attributes" (check with detect.py --raw).
+  ToolCallsMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Condition: WithSpanMetricFilter
+    Properties:
+      LogGroupName: aws/spans
+      FilterName: agent-workshop-tool-calls
+      FilterPattern: '{ $.name = "handle_request" }'
+      MetricTransformations:
+        - MetricNamespace: !Ref MetricNamespace
+          MetricName: ToolCallsPerRequest
+          MetricValue: $.attributes.agent_tool_calls
+          Unit: Count
+
+  ToolCallsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: WithSpanMetricFilter
+    Properties:
+      AlarmName: agent-workshop-tool-calls
+      AlarmDescription: One agent request made more tool calls than MaxToolCalls
+      Namespace: !Ref MetricNamespace
+      MetricName: ToolCallsPerRequest
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: !Ref MaxToolCalls
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  ToolCallsPerTraceQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: agent-workshop/1-tool-calls-per-trace
+      LogGroupNames: [aws/spans]
+      QueryString: |
+        filter `attributes.gen_ai.operation.name` = "execute_tool"
+        | stats count(*) as tool_calls by traceId
+        | sort tool_calls desc
+        | limit 20
+
+  RepeatedCallsQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: agent-workshop/2-repeated-tool-calls
+      LogGroupNames: [aws/spans]
+      QueryString: |
+        filter `attributes.gen_ai.operation.name` = "execute_tool"
+        | stats count(*) as calls by traceId, `attributes.gen_ai.tool.name`, `attributes.gen_ai.tool.call.arguments`
+        | sort calls desc
+        | limit 20
+
+  FindEmailQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: agent-workshop/3-find-the-email
+      LogGroupNames: [aws/spans]
+      QueryString: |
+        fields @timestamp, name, traceId
+        | filter @message like "budi@example.com"
+        | sort @timestamp desc
+        | limit 20
+
+Outputs:
+  AlertTopicArn:
+    Value: !Ref AlertTopic
+  FlaggedRequestsAlarmName:
+    Value: !Ref FlaggedRequestsAlarm

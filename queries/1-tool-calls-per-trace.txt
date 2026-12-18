@@ -1,0 +1,4 @@
+filter `attributes.gen_ai.operation.name` = "execute_tool"
+| stats count(*) as tool_calls by traceId
+| sort tool_calls desc
+| limit 20
